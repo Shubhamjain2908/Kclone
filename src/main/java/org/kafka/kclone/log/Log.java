@@ -10,8 +10,11 @@ import java.io.PrintWriter;
 import java.io.RandomAccessFile;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import lombok.Getter;
 import lombok.extern.slf4j.Slf4j;
+import org.kafka.kclone.exception.LogInitializationException;
+import org.kafka.kclone.exception.LogWriteException;
 
 @Slf4j
 @Getter
@@ -21,32 +24,42 @@ public class Log {
 
   public Log(String logFilePath) {
     this.logFilePath = logFilePath;
-    // Initialize log file if it doesn't exist
+    initializeLogFile();
+    currentOffset = getLastOffsetFromFile(); // Initialize offset from existing file
+  }
+
+  private void initializeLogFile() {
     File logFile = new File(logFilePath);
     if (!logFile.exists()) {
       try {
-        var isCreated = logFile.createNewFile();
-        log.info("Created log file: {}", isCreated);
+        boolean created = logFile.createNewFile();
+        log.info("Created log file: {}", created);
       } catch (IOException e) {
         log.error("Error creating log file: {}", e.getMessage());
+        throw new LogInitializationException("Failed to create log file", e);
       }
     }
-    currentOffset = getLastOffsetFromFile(); // Initialize offset from existing file
   }
 
   // Appends a message to the log file and returns the assigned offset
   public long append(String messagePayload) {
     long offsetToAssign = currentOffset++; // Assign current offset and then increment
     Message message = new Message(offsetToAssign, messagePayload);
-    try (FileWriter fw = new FileWriter(logFilePath, true); // Append mode
-        BufferedWriter bw = new BufferedWriter(fw); PrintWriter out = new PrintWriter(bw)) {
-      // Simple format: offset|payload\n
-      out.println(message.getOffset() + "|" + message.getPayload());
+    writeMessageToFile(message);
+    return offsetToAssign;
+  }
+
+  private void writeMessageToFile(Message message) {
+    try (PrintWriter out = new PrintWriter(new BufferedWriter(new FileWriter(logFilePath, true)))) {
+      out.println(formatMessage(message));
     } catch (IOException e) {
       log.error("Error appending to log file: {}", e.getMessage());
-      return -1; // Indicate failure
+      throw new LogWriteException("Failed to write message", e);
     }
-    return offsetToAssign;
+  }
+
+  private String formatMessage(Message message) {
+    return message.getOffset() + "|" + message.getPayload();
   }
 
   public List<Message> read(long startingOffset) {
@@ -54,20 +67,7 @@ public class Log {
     try (FileReader fr = new FileReader(logFilePath); BufferedReader br = new BufferedReader(fr)) {
       String line;
       while ((line = br.readLine()) != null) {
-        String[] parts = line.split("\\|", 2); // Split by first '|'
-        if (parts.length == 2) {
-          try {
-            long offset = Long.parseLong(parts[0]);
-            if (offset >= startingOffset) {
-              String payload = parts[1];
-              messages.add(new Message(offset, payload));
-            }
-          } catch (NumberFormatException e) {
-            log.error("Error parsing offset in log: {}", line);
-          }
-        } else {
-          log.error("Invalid log line format: {}", line);
-        }
+        parseLogLine(line, startingOffset).ifPresent(messages::add);
       }
     } catch (IOException e) {
       log.error("Error reading from log file: {}", e.getMessage());
@@ -75,7 +75,23 @@ public class Log {
     return messages;
   }
 
-  // Get the last offset by reading the last line of the log file
+  private Optional<Message> parseLogLine(String line, long startingOffset) {
+    String[] parts = line.split("\\|", 2);
+    if (parts.length != 2) {
+      log.error("Invalid log line format: {}", line);
+      return Optional.empty();
+    }
+    try {
+      long offset = Long.parseLong(parts[0]);
+      if (offset >= startingOffset) {
+        return Optional.of(new Message(offset, parts[1]));
+      }
+    } catch (NumberFormatException e) {
+      log.error("Error parsing offset in log: {}", line);
+    }
+    return Optional.empty();
+  }
+
   private long getLastOffsetFromFile() {
     long lastOffset = -1; // Default if file is empty or error
     File file = new File(logFilePath);
@@ -105,6 +121,7 @@ public class Log {
             }
           }
         }
+
       }
     } catch (IOException e) {
       log.error("Error reading last offset from file: {}", e.getMessage());
